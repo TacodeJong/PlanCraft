@@ -28,7 +28,10 @@ pub enum Profile {
     /// stretches an 8-day task across the whole span. Each leaf keeps its calculated start as
     /// "start no earlier than", which Project does not throw away on recalculation. Milestones
     /// stay zero-duration. Only work resources are assigned, and only on leaf tasks. Those names
-    /// are also written on each task in a text column named Resources.
+    /// are also written on each task in a text column named Resources. Task notes stay in the
+    /// task details and are repeated in a text column named Notes. Deliverable, row mark, mark
+    /// note, bar color, recipients and workflow status go in text columns too: an existing custom
+    /// field of that name is filled, otherwise a column is added while ten custom fields remain.
     PlannerPremium,
 }
 
@@ -129,7 +132,9 @@ pub fn export_with(p: &Project, profile: Profile) -> (String, Vec<String>) {
             note("assigned people were written in the Resources column; Planner Premium does not import resource rows");
         }
     }
-    if !defs.is_empty() || !planner.is_empty() || resource_field.is_some() {
+    let columns =
+        if profile == Profile::PlannerPremium { planner_columns(p, &slots, resource_field, &mut note) } else { PlannerColumns::default() };
+    if !defs.is_empty() || !planner.is_empty() || resource_field.is_some() || columns.any() {
         w.open("ExtendedAttributes");
         for (fid, slot, f) in &defs {
             w.open("ExtendedAttribute");
@@ -164,16 +169,13 @@ pub fn export_with(p: &Project, profile: Profile) -> (String, Vec<String>) {
             w.close("ExtendedAttribute");
         }
         if let Some(slot) = resource_field {
-            if let Some(fid) = codes::field_id(slot) {
-                w.open("ExtendedAttribute");
-                w.leaf("FieldID", fid);
-                w.leaf("FieldName", slot.field_name());
-                w.leaf("CFType", codes::cf_type_code(CustomFieldKind::Text));
-                w.leaf("ElemType", 20);
-                w.leaf("UserDef", 1);
-                w.leaf("Alias", RESOURCE_COLUMN);
-                w.close("ExtendedAttribute");
-            }
+            write_text_alias(&mut w, slot, RESOURCE_COLUMN);
+        }
+        if let Some(slot) = columns.notes {
+            write_text_alias(&mut w, slot, NOTES_COLUMN);
+        }
+        for (slot, column) in &columns.extras {
+            write_text_alias(&mut w, *slot, column.alias());
         }
         w.close("ExtendedAttributes");
     }
@@ -216,7 +218,7 @@ pub fn export_with(p: &Project, profile: Profile) -> (String, Vec<String>) {
     w.leaf("Summary", 1);
     w.close("Task");
     for (i, t) in p.tasks.iter().enumerate() {
-        task(&mut w, p, i, t, &slots, resource_field, profile, &mut note);
+        task(&mut w, p, i, t, &slots, resource_field, &columns, profile, &mut note);
     }
     w.close("Tasks");
 
@@ -584,12 +586,6 @@ fn has_named_work_assignment(p: &Project) -> bool {
     p.assignments.iter().any(|a| p.resource(a.resource).is_some_and(|r| r.kind == ResourceType::Work && !r.name.is_empty()))
 }
 
-/// The first task text slot that is not already a user custom field.
-fn resource_column(slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>) -> Option<Slot> {
-    let limit = codes::user_slot_limit(CustomFieldKind::Text);
-    (1..=limit).find(|number| !text_slot_taken(slots, *number)).map(|number| Slot { kind: CustomFieldKind::Text, number })
-}
-
 fn text_slot_taken(slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>, number: usize) -> bool {
     slots.values().any(|(fid, kind)| *kind == CustomFieldKind::Text && codes::slot_of(*fid).is_some_and(|slot| slot.number == number))
 }
@@ -640,6 +636,303 @@ fn append_limited(text: &mut String, name: &str, limit: usize) -> bool {
     text.push_str(sep);
     text.push_str(piece);
     whole
+}
+
+/// Alias of the text column that repeats task notes. The details pane still has the full note.
+const NOTES_COLUMN: &str = "Notes";
+/// Planner Premium's project import keeps this many custom fields.
+const PLANNER_CUSTOM_FIELDS: usize = 10;
+
+/// A value Planner's grid does not show on its own, carried in a text column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DisplayColumn {
+    RowMark,
+    MarkNote,
+    MilestoneType,
+    BarColor,
+    Recipients,
+    Status,
+}
+
+impl DisplayColumn {
+    const ALL: [DisplayColumn; 6] = [
+        DisplayColumn::RowMark,
+        DisplayColumn::MarkNote,
+        DisplayColumn::MilestoneType,
+        DisplayColumn::BarColor,
+        DisplayColumn::Recipients,
+        DisplayColumn::Status,
+    ];
+
+    fn alias(self) -> &'static str {
+        match self {
+            DisplayColumn::RowMark => "Row Mark",
+            DisplayColumn::MarkNote => "Mark Note",
+            DisplayColumn::MilestoneType => "Milestone Type",
+            DisplayColumn::BarColor => "Bar Color",
+            DisplayColumn::Recipients => "Recipients",
+            DisplayColumn::Status => "Status",
+        }
+    }
+
+    fn export_note(self) -> &'static str {
+        match self {
+            DisplayColumn::RowMark => "row marks were written in the Row Mark column",
+            DisplayColumn::MarkNote => "mark notes were written in the Mark Note column",
+            DisplayColumn::MilestoneType => "deliverables were written in the Milestone Type column",
+            DisplayColumn::BarColor => "bar colors were written in the Bar Color column",
+            DisplayColumn::Recipients => "recipients were written in the Recipients column",
+            DisplayColumn::Status => "workflow status was written in the Status column",
+        }
+    }
+}
+
+/// Text columns added for Planner, besides the Resources column and the plan's own custom fields.
+#[derive(Default)]
+struct PlannerColumns {
+    notes: Option<Slot>,
+    extras: Vec<(Slot, DisplayColumn)>,
+}
+
+impl PlannerColumns {
+    fn any(&self) -> bool {
+        self.notes.is_some() || !self.extras.is_empty()
+    }
+}
+
+/// The first free task text slot, skipping user custom fields and `taken` slot numbers.
+fn free_text_slot(slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>, taken: &[usize]) -> Option<Slot> {
+    let limit = codes::user_slot_limit(CustomFieldKind::Text);
+    (1..=limit)
+        .find(|number| !taken.contains(number) && !text_slot_taken(slots, *number))
+        .map(|number| Slot { kind: CustomFieldKind::Text, number })
+}
+
+fn resource_column(slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>) -> Option<Slot> {
+    free_text_slot(slots, &[])
+}
+
+fn planner_columns(
+    p: &Project,
+    slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>,
+    resource_field: Option<Slot>,
+    note: &mut impl FnMut(&'static str),
+) -> PlannerColumns {
+    let mut taken = Vec::new();
+    if let Some(slot) = resource_field {
+        taken.push(slot.number);
+    }
+    let mut budget = PLANNER_CUSTOM_FIELDS.saturating_sub(slots.len());
+    if resource_field.is_some() {
+        budget = budget.saturating_sub(1);
+    }
+    let notes = if p.tasks.iter().any(|t| !t.notes.trim().is_empty()) {
+        if budget == 0 {
+            note("task notes were left out of the Notes column; Planner Premium keeps ten custom fields");
+            None
+        } else {
+            match free_text_slot(slots, &taken) {
+                Some(slot) => {
+                    taken.push(slot.number);
+                    budget = budget.saturating_sub(1);
+                    note("task notes were also written in the Notes column");
+                    Some(slot)
+                }
+                None => {
+                    note("task notes were left out of the Notes column; every text field was already in use");
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let mut extras = Vec::new();
+    for column in DisplayColumn::ALL {
+        let named = named_column(p, slots, column);
+        let has_value = p.tasks.iter().any(|t| display_value(p, t, column).is_some());
+        if !has_value {
+            continue;
+        }
+        if named {
+            note(column.export_note());
+            continue;
+        }
+        if budget == 0 {
+            note("some columns were left out; Planner Premium keeps ten custom fields");
+            break;
+        }
+        let Some(slot) = free_text_slot(slots, &taken) else {
+            note("some columns were left out; every text field was already in use");
+            break;
+        };
+        taken.push(slot.number);
+        budget = budget.saturating_sub(1);
+        extras.push((slot, column));
+        note(column.export_note());
+    }
+    PlannerColumns { notes, extras }
+}
+
+/// A user text field already carries this column, so its values are filled instead of a new column.
+fn named_column(p: &Project, slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>, column: DisplayColumn) -> bool {
+    p.custom_fields.iter().any(|f| f.kind == CustomFieldKind::Text && slots.contains_key(&f.id) && known_column(&f.name) == Some(column))
+}
+
+fn known_column(name: &str) -> Option<DisplayColumn> {
+    Some(match field_key(name).as_str() {
+        "row mark" | "markering" => DisplayColumn::RowMark,
+        "mark note" | "markeringnotitie" => DisplayColumn::MarkNote,
+        "milestone type" | "deliverable" | "oplevering" => DisplayColumn::MilestoneType,
+        "bar color" | "balkkleur" => DisplayColumn::BarColor,
+        "recipients" | "ontvangers" => DisplayColumn::Recipients,
+        "status" => DisplayColumn::Status,
+        _ => return None,
+    })
+}
+
+fn field_key(name: &str) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for c in name.chars() {
+        if c.is_whitespace() {
+            gap = !out.is_empty();
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+fn display_value(p: &Project, t: &Task, column: DisplayColumn) -> Option<(String, bool)> {
+    match column {
+        DisplayColumn::RowMark => t.row_mark.map(|mark| fit_text(mark.label())),
+        DisplayColumn::MarkNote => nonempty_fit(&t.mark_note),
+        DisplayColumn::MilestoneType => nonempty_fit(&t.deliverable),
+        DisplayColumn::BarColor => t.bar_color.map(hex_color).map(|text| (text, false)),
+        DisplayColumn::Recipients => {
+            let (text, cut) = recipient_names(p, t.id);
+            if text.is_empty() { None } else { Some((text, cut)) }
+        }
+        DisplayColumn::Status => {
+            if t.status == TaskStatus::NotStarted {
+                None
+            } else {
+                Some(fit_text(t.status.label()))
+            }
+        }
+    }
+}
+
+fn nonempty_fit(raw: &str) -> Option<(String, bool)> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let fitted = fit_text(raw);
+    if fitted.0.is_empty() { None } else { Some(fitted) }
+}
+
+/// One line, cut at [`RESOURCE_COLUMN_CHARS`]. The bool is true when characters were dropped.
+fn fit_text(raw: &str) -> (String, bool) {
+    let mut flat = String::new();
+    let mut gap = false;
+    for c in raw.chars() {
+        if c.is_whitespace() {
+            gap = !flat.is_empty();
+            continue;
+        }
+        if gap {
+            flat.push(' ');
+            gap = false;
+        }
+        flat.push(c);
+    }
+    let mut count = 0usize;
+    let mut end = flat.len();
+    for (i, _) in flat.char_indices() {
+        if count == RESOURCE_COLUMN_CHARS {
+            end = i;
+            break;
+        }
+        count += 1;
+    }
+    let Some(piece) = flat.get(..end) else { return (String::new(), true) };
+    (piece.to_string(), count < flat.chars().count())
+}
+
+fn hex_color([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Work-resource names on tasks that wait for `task` (a link or a milestone membership).
+fn recipient_names(p: &Project, task: TaskId) -> (String, bool) {
+    let mut text = String::new();
+    let mut truncated = false;
+    for other in &p.tasks {
+        let waits =
+            other.predecessors.iter().any(|d| d.predecessor == TaskRef::Local(task)) || other.members.contains(&TaskRef::Local(task));
+        if !waits {
+            continue;
+        }
+        for a in &p.assignments {
+            if a.task != other.id {
+                continue;
+            }
+            let Some(r) = p.resource(a.resource) else { continue };
+            if r.kind != ResourceType::Work || r.name.is_empty() {
+                continue;
+            }
+            if !append_limited(&mut text, &r.name, RESOURCE_COLUMN_CHARS) {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    (text, truncated)
+}
+
+fn write_text_alias(w: &mut Writer, slot: Slot, alias: &str) {
+    let Some(fid) = codes::field_id(slot) else { return };
+    w.open("ExtendedAttribute");
+    w.leaf("FieldID", fid);
+    w.leaf("FieldName", slot.field_name());
+    w.leaf("CFType", codes::cf_type_code(CustomFieldKind::Text));
+    w.leaf("ElemType", 20);
+    w.leaf("UserDef", 1);
+    w.leaf("Alias", alias);
+    w.close("ExtendedAttribute");
+}
+
+fn write_text_value(w: &mut Writer, fid: u32, text: &str) {
+    w.open("ExtendedAttribute");
+    w.leaf("FieldID", fid);
+    w.leaf("Value", text);
+    w.close("ExtendedAttribute");
+}
+
+fn custom_text(value: &CustomValue) -> Option<&str> {
+    match value {
+        CustomValue::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn write_display(w: &mut Writer, fid: u32, p: &Project, t: &Task, column: DisplayColumn, note: &mut impl FnMut(&'static str)) {
+    let Some((text, cut)) = display_value(p, t, column) else { return };
+    if text.is_empty() {
+        return;
+    }
+    if cut {
+        note("a text column was shortened to 255 characters");
+    }
+    write_text_value(w, fid, &text);
 }
 
 fn used_planner_fields(p: &Project) -> Vec<codes::PlannerField> {
@@ -695,6 +988,7 @@ fn task(
     t: &Task,
     slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>,
     resource_field: Option<Slot>,
+    columns: &PlannerColumns,
     profile: Profile,
     note: &mut impl FnMut(&'static str),
 ) {
@@ -846,6 +1140,9 @@ fn task(
     }
     for (field, value) in &t.custom {
         let Some((fid, kind)) = slots.get(field) else { continue };
+        if profile == Profile::PlannerPremium && custom_text(value).is_some_and(|text| text.trim().is_empty()) {
+            continue;
+        }
         let text = match value {
             CustomValue::Text(s) => s.clone(),
             CustomValue::Number(n) => n.to_string(),
@@ -861,6 +1158,32 @@ fn task(
         }
         w.close("ExtendedAttribute");
     }
+    if profile == Profile::PlannerPremium {
+        for f in &p.custom_fields {
+            if f.kind != CustomFieldKind::Text {
+                continue;
+            }
+            let Some(column) = known_column(&f.name) else { continue };
+            if t.custom.get(&f.id).is_some_and(|value| custom_text(value).is_some_and(|text| !text.trim().is_empty())) {
+                continue;
+            }
+            let Some((fid, _)) = slots.get(&f.id) else { continue };
+            write_display(w, *fid, p, t, column, note);
+        }
+        if let Some(slot) = columns.notes
+            && let Some(fid) = codes::field_id(slot)
+            && let Some((text, cut)) = nonempty_fit(&t.notes)
+        {
+            if cut {
+                note("task notes were shortened to fit the Notes column");
+            }
+            write_text_value(w, fid, &text);
+        }
+        for (slot, column) in &columns.extras {
+            let Some(fid) = codes::field_id(*slot) else { continue };
+            write_display(w, fid, p, t, *column, note);
+        }
+    }
     if profile != Profile::PlannerPremium {
         for (field, value) in planner_entries(t) {
             let Some(fid) = codes::field_id(field.slot()) else { continue };
@@ -870,18 +1193,18 @@ fn task(
             w.close("ExtendedAttribute");
         }
     }
-    if let Some(slot) = resource_field {
-        if let Some(fid) = codes::field_id(slot) {
-            let (text, truncated) = assigned_names(p, t.id);
-            if !text.is_empty() {
-                if truncated {
-                    note("assigned names were shortened to fit the Resources column");
-                }
-                w.open("ExtendedAttribute");
-                w.leaf("FieldID", fid);
-                w.leaf("Value", text);
-                w.close("ExtendedAttribute");
+    if let Some(slot) = resource_field
+        && let Some(fid) = codes::field_id(slot)
+    {
+        let (text, truncated) = assigned_names(p, t.id);
+        if !text.is_empty() {
+            if truncated {
+                note("assigned names were shortened to fit the Resources column");
             }
+            w.open("ExtendedAttribute");
+            w.leaf("FieldID", fid);
+            w.leaf("Value", text);
+            w.close("ExtendedAttribute");
         }
     }
     for (n, i) in &t.interim {

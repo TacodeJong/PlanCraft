@@ -23,6 +23,27 @@ use crate::theme;
 use crate::views;
 use crate::widgets::craft;
 
+/// OS window title. The path is included so two copies of the same plan are not the same window.
+fn window_title(doc: &Document) -> String {
+    match &doc.path {
+        Some(path) => format!("{} — {} - PlanCraft", doc.title(), path.display()),
+        None => format!("{} - PlanCraft", doc.title()),
+    }
+}
+
+/// The open plan's location for the status bar, and the same text for the hover tip.
+fn file_location(doc: &Document, unsaved: &str, on_server: &str) -> (String, String) {
+    if let Some(path) = &doc.path {
+        let text = path.display().to_string();
+        (text.clone(), text)
+    } else if let Some(shared) = &doc.shared {
+        let text = if shared.name.is_empty() { on_server.to_string() } else { format!("{on_server}: {}", shared.name) };
+        (text.clone(), text)
+    } else {
+        (unsaved.to_string(), unsaved.to_string())
+    }
+}
+
 pub struct PlanCraftApp {
     ws: SharedWorkspace,
     st: UiState,
@@ -2021,6 +2042,15 @@ impl PlanCraftApp {
         let doc = ws.active_doc_mut();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
+            if let Some(doc) = doc.as_ref() {
+                let (shown, tip) = file_location(doc, self.st.t("status_bar.unsaved"), self.st.t("status_bar.on_server"));
+                let max_w = (ui.available_width() - 520.0).clamp(160.0, 900.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(max_w);
+                    ui.add(egui::Label::new(RichText::new(shown).size(12.0).color(theme::pal().TEXT)).truncate()).on_hover_text(tip);
+                });
+                ui.separator();
+            }
             // The free-form message (often a file path) keeps its case; "Ready" is a HUD label.
             match &self.status {
                 Some((m, at)) if at.elapsed() < StdDuration::from_secs(8) => {
@@ -3098,8 +3128,8 @@ impl PlanCraftApp {
             }
         }
 
-        // Window title.
-        let title = ws.active_doc().map(|d| format!("{} - PlanCraft", d.title())).unwrap_or_else(|| "PlanCraft".into());
+        // Window title. The path is in it so two copies of the same plan are not the same window.
+        let title = ws.active_doc().map(window_title).unwrap_or_else(|| "PlanCraft".into());
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
@@ -6256,7 +6286,7 @@ mod ui_tests {
             doc.handle
         };
         assert!(matches!(h.state().disk_bars.get(&handle).map(|b| &b.kind), Some(DiskBarKind::Missing { .. })));
-        assert_eq!(h.state().last_title, "plan* - PlanCraft");
+        assert_eq!(h.state().last_title, format!("plan* — {} - PlanCraft", path.display()));
 
         h.state_mut().disk_action = Some((handle, DiskAction::Save));
         h.run_steps(2);

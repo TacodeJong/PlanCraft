@@ -102,7 +102,7 @@ def _fill(args: argparse.Namespace) -> int:
     args.out = dest
     plan = load_path(source)
     project, notes = to_project(plan)
-    warnings = write_project(project, args.template, args.out)
+    warnings = write_project(project, args.template, args.out, plan.aliases)
     print(f"Wrote {args.out}")
     print(
         ", ".join(
@@ -136,7 +136,7 @@ def _push(args: argparse.Namespace) -> int:
         plan = load_path(args.xml)
         project, notes = to_project(plan)
         profile = apply_planner_profile(project.tasks)
-        warnings = write_project(project, args.template, dest)
+        warnings = write_project(project, args.template, dest, plan.aliases)
         print(f"Wrote {dest}")
         if profile:
             print("Planner profile:")

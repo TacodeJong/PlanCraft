@@ -118,6 +118,9 @@ class XmlPlan:
     resources: list[XmlResource]
     assignments: list[XmlAssignment]
     notes: list[str]
+    # Text-field id -> the name Planner shows in Add column. The MPP template
+    # only lists a custom column when this name is stored beside the field id.
+    aliases: dict[int, str] = field(default_factory=dict)
 
 
 # PjField ids for task custom columns, Text1.. and so on. Published enumeration.
@@ -211,6 +214,7 @@ def _project(root: ET.Element) -> XmlPlan:
         resources=[],
         assignments=[],
         notes=notes,
+        aliases=_text_aliases(root),
     )
     calendars = _child(root, "Calendars")
     if calendars is not None:
@@ -244,6 +248,24 @@ def _project(root: ET.Element) -> XmlPlan:
     return plan
 
 
+def _text_aliases(root: ET.Element) -> dict[int, str]:
+    """Project-level text field names (Alias), keyed by PjField id."""
+    node = _child(root, "ExtendedAttributes")
+    if node is None:
+        return {}
+    out: dict[int, str] = {}
+    for attr in _children(node, "ExtendedAttribute"):
+        fid = _int(_text(attr, "FieldID"))
+        alias = (_text(attr, "Alias") or "").strip()
+        if fid is None or not alias:
+            continue
+        slot = _SLOT.get(fid)
+        if slot is None or slot[0] != "text":
+            continue
+        out[fid] = alias
+    return out
+
+
 def _task(node: ET.Element, plan: XmlPlan, notes: list[str]) -> XmlTask | None:
     if _flag(_text(node, "IsNull")):
         return None
@@ -262,7 +284,10 @@ def _task(node: ET.Element, plan: XmlPlan, notes: list[str]) -> XmlTask | None:
     if elapsed:
         _note(notes, "elapsed durations were written as working time of the same length")
     milestone = _flag(_text(node, "Milestone"))
-    if milestone or (minutes == 0 and _text(node, "Duration") is not None):
+    zero_length = minutes == 0 and _text(node, "Duration") is not None
+    # A milestone with a real duration (1 hour, 120 minutes) keeps that length.
+    # Zeroing it here made Planner show the default hour as "0,13 dagen".
+    if (milestone or zero_length) and not (minutes and minutes > 0):
         duration_days = 0.0
         milestone = True
     elif minutes is None:
@@ -273,6 +298,8 @@ def _task(node: ET.Element, plan: XmlPlan, notes: list[str]) -> XmlTask | None:
             _note(notes, "a task had no duration; working days were estimated from its start and finish")
     else:
         duration_days = round(minutes / plan.minutes_per_day, 4)
+        if milestone or zero_length:
+            milestone = True
     constraint = _CONSTRAINTS.get(_int(_text(node, "ConstraintType")) if _text(node, "ConstraintType") else 0, None)
     if _text(node, "ConstraintType") and _int(_text(node, "ConstraintType")) not in _CONSTRAINTS:
         _note(notes, f"task {uid} has an unknown constraint type; it was left out")

@@ -940,4 +940,95 @@ fn planner_profile_keeps_duration_milestones_and_work_assignments() {
     assert!(notes.contains("deadlines were left out"));
     assert!(notes.contains("material and cost"));
     assert!(notes.contains("Resources column"));
+    assert!(!xml.contains("<Alias>Notes</Alias>"), "a task without notes does not take a Notes column");
+}
+
+/// Notes stay in the task details and are repeated as one line in a Notes column. Deliverable,
+/// row mark, mark note, bar color and recipients fill the plan's text fields of those names.
+/// A value already stored on the task is kept.
+#[test]
+fn planner_profile_repeats_notes_and_fills_the_named_columns() {
+    let mut p = Project::new("Cycle", d(2026, 10, 15));
+    let task = p.add_task("Write", None);
+    let gate = p.add_milestone("Gate", None);
+    p.add_custom_field("Milestone Type", CustomFieldKind::Text, &[]).unwrap();
+    p.add_custom_field("Row Mark", CustomFieldKind::Text, &[]).unwrap();
+    let mark_note = p.add_custom_field("Mark Note", CustomFieldKind::Text, &[]).unwrap();
+    p.add_custom_field("Bar Color", CustomFieldKind::Text, &[]).unwrap();
+    p.add_custom_field("Recipients", CustomFieldKind::Text, &[]).unwrap();
+    p.set_custom_value(task, mark_note, Some(CustomValue::Text("kept".into()))).unwrap();
+    {
+        let row = p.task_mut(task).unwrap();
+        row.notes = "First line\nSecond line".into();
+        row.row_mark = Some(RowMark::Pink);
+        row.mark_note = "Who owns this?".into();
+        row.bar_color = Some([196, 75, 139]);
+    }
+    p.task_mut(gate).unwrap().deliverable = "Besluit".into();
+    let ana = p.add_resource("Ana");
+    p.assign(gate, ana, Some(1.0), None).unwrap();
+    p.link(task.into(), gate, LinkType::FS, Lag::None).unwrap();
+    recalculate(&mut p);
+
+    let (xml, notes) = mspdi::to_xml_for_planner(&p);
+    assert!(xml.contains("<FieldName>Text1</FieldName>"));
+    assert!(xml.contains("<Alias>Milestone Type</Alias>"));
+    assert!(xml.contains("<FieldName>Text6</FieldName>"));
+    assert!(xml.contains("<Alias>Resources</Alias>"));
+    assert!(xml.contains("<FieldName>Text7</FieldName>"));
+    assert!(xml.contains("<Alias>Notes</Alias>"));
+    let task_xml = task_slice(&xml, "Write");
+    assert!(task_xml.contains("<Notes>First line\nSecond line</Notes>"), "the details keep the line break");
+    assert!(task_xml.contains("<Value>First line Second line</Value>"));
+    assert!(task_xml.contains("<Value>Pink</Value>"));
+    assert!(task_xml.contains("<Value>kept</Value>"));
+    assert!(!task_xml.contains("Who owns this?"), "a stored mark note is not replaced");
+    assert!(task_xml.contains("<Value>#C44B8B</Value>"));
+    assert!(task_xml.contains("<Value>Ana</Value>"), "Ana waits on this task, so Ana is a recipient");
+    let gate_xml = task_slice(&xml, "Gate");
+    assert!(gate_xml.contains("<Value>Besluit</Value>"));
+    assert!(gate_xml.contains("<Value>Ana</Value>"));
+    let joined = notes.join("\n");
+    assert!(joined.contains("Notes column"));
+    assert!(joined.contains("Milestone Type"));
+    assert!(joined.contains("Row Mark"));
+    assert!(joined.contains("Bar Color"));
+    assert!(joined.contains("Recipients"));
+}
+
+/// Without those custom fields, the same values become their own columns and Notes does not take
+/// the Resources slot.
+#[test]
+fn planner_profile_adds_notes_and_row_mark_after_resources() {
+    let mut p = Project::new("Cycle", d(2026, 10, 15));
+    let task = p.add_task("Write", None);
+    p.task_mut(task).unwrap().notes = "a".repeat(300);
+    p.task_mut(task).unwrap().row_mark = Some(RowMark::Blue);
+    p.task_mut(task).unwrap().status = TaskStatus::Busy;
+    let ana = p.add_resource("Ana");
+    p.assign(task, ana, Some(1.0), None).unwrap();
+    recalculate(&mut p);
+
+    let (xml, notes) = mspdi::to_xml_for_planner(&p);
+    assert!(xml.contains("<FieldName>Text1</FieldName>"));
+    assert!(xml.contains("<Alias>Resources</Alias>"));
+    assert!(xml.contains("<FieldName>Text2</FieldName>"));
+    assert!(xml.contains("<Alias>Notes</Alias>"));
+    assert!(xml.contains("<Alias>Row Mark</Alias>"));
+    assert!(xml.contains("<Alias>Status</Alias>"));
+    let task_xml = task_slice(&xml, "Write");
+    assert!(task_xml.contains(&format!("<Notes>{}</Notes>", "a".repeat(300))));
+    assert!(task_xml.contains(&format!("<Value>{}</Value>", "a".repeat(255))));
+    assert!(!task_xml.contains(&format!("<Value>{}</Value>", "a".repeat(256))));
+    assert!(task_xml.contains("<Value>Blue</Value>"));
+    assert!(task_xml.contains("<Value>Bezig</Value>"));
+    let joined = notes.join("\n");
+    assert!(joined.contains("shortened"));
+    assert!(joined.contains("Status"));
+}
+
+fn task_slice(xml: &str, name: &str) -> &str {
+    let at = xml.find(name).unwrap();
+    let end = xml[at..].find("</Task>").unwrap() + at;
+    &xml[at..end]
 }

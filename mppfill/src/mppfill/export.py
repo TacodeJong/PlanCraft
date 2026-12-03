@@ -10,7 +10,7 @@ from pymppwriter import MppWriter, Project, ScheduleWarning, validate
 
 from .errors import MppFillError
 from .limits import MAX_FILE_BYTES, OLE_MAGIC
-from .template_fix import prepare_template, publish_schedule
+from .template_fix import install_text_aliases, prepare_template, publish_schedule
 
 DEFAULT_TEMPLATE = Path(os.environ.get("MPPFILL_TEMPLATE", r"D:\Drenthe\PLANNER-cyclus.mpp"))
 
@@ -41,7 +41,7 @@ def check_output(path: Path, template: Path, source: Path | None, force: bool) -
         raise MppFillError(f"{parent} does not exist")
 
 
-def write_project(project: Project, template: Path, dest: Path) -> list[str]:
+def write_project(project: Project, template: Path, dest: Path, aliases: dict[int, str] | None = None) -> list[str]:
     """Write `dest` from `template`. Returns schedule warnings. Does not replace an existing file itself."""
     check_template(template)
     try:
@@ -55,6 +55,7 @@ def write_project(project: Project, template: Path, dest: Path) -> list[str]:
     try:
         writer = MppWriter(str(template))
         prepare_template(writer)
+        install_text_aliases(writer, aliases or {})
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ScheduleWarning)
             writer.write(project, str(temporary))

@@ -413,3 +413,142 @@ def _blank_schedule_fields(writer: MppWriter, proto: dict) -> None:
     proto["rec"] = bytes(record)
     proto["meta"] = bytes(meta)
     proto["meta2"] = bytes(meta2)
+
+
+# Task custom-field names live in this props entry of the task storage. Planner's
+# Add column list shows a text field only when its name is stored here. The XML
+# alias alone never reaches the MPP.
+_TASK_PROPS = "   114/TBkndTask/Props"
+_TEXT_ALIAS_KEY = 0x4400001
+_ALIAS_CHARS = 128
+_FIELD_RECORD = 88
+
+
+def install_text_aliases(writer: MppWriter, aliases: dict[int, str]) -> None:
+    """Add text-field names that the template does not already carry."""
+    wanted = _clean_aliases(aliases)
+    if not wanted:
+        return
+    try:
+        blob = writer._get(_TASK_PROPS)
+    except KeyError:
+        return
+    header, props, order = blocks.parse_props(blob)
+    value = props.get(_TEXT_ALIAS_KEY)
+    if value is None:
+        return
+    parsed = _split_alias_value(value)
+    if parsed is None:
+        return
+    entries, prefix, records, suffix = parsed
+    known = {fid for fid, _ in entries}
+    names = {name.casefold() for _, name in entries}
+    changed = False
+    for fid, name in wanted.items():
+        if fid in known or name.casefold() in names or not records:
+            continue
+        entries.append((fid, name))
+        records.append(_fresh_record(records, fid))
+        known.add(fid)
+        names.add(name.casefold())
+        changed = True
+    if not changed:
+        return
+    props[_TEXT_ALIAS_KEY] = _build_alias_value(entries, prefix, records, suffix)
+    writer._set(_TASK_PROPS, blocks.build_props(header, props, order))
+
+
+def _clean_aliases(aliases: dict[int, str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for fid, name in aliases.items():
+        if not isinstance(fid, int) or fid <= 0:
+            continue
+        text = " ".join(str(name).split())
+        if not text:
+            continue
+        if len(text) > _ALIAS_CHARS:
+            text = text[:_ALIAS_CHARS]
+        out[fid] = text
+    return out
+
+
+def _split_alias_value(value: bytes) -> tuple[list[tuple[int, str]], bytes, list[bytes], bytes] | None:
+    if len(value) < 12:
+        return None
+    size_a, size_b, count = struct.unpack_from("<III", value, 0)
+    if size_a != size_b or not 0 <= count <= 64:
+        return None
+    table_end = 12 + count * 8
+    block_end = 4 + size_b
+    if table_end > block_end or block_end > len(value):
+        return None
+    entries: list[tuple[int, str]] = []
+    for i in range(count):
+        fid, offset = struct.unpack_from("<II", value, 12 + i * 8)
+        start = 4 + offset
+        if start < table_end or start >= block_end:
+            return None
+        raw = value[start:block_end]
+        cut = _utf16_end(raw)
+        if cut is None:
+            return None
+        try:
+            name = raw[:cut].decode("utf-16le")
+        except UnicodeDecodeError:
+            return None
+        entries.append((fid, name))
+    found = _find_records(value[block_end:], count)
+    if found is None:
+        return None
+    at, records = found
+    tail = value[block_end:]
+    return entries, tail[:at], records, tail[at + 8 + count * _FIELD_RECORD:]
+
+
+def _find_records(tail: bytes, count: int) -> tuple[int, list[bytes]] | None:
+    need = count * _FIELD_RECORD
+    for pos in range(0, len(tail) - 8, 4):
+        rec_count, rec_bytes = struct.unpack_from("<II", tail, pos)
+        if rec_count != count or rec_bytes != need or pos + 8 + need > len(tail):
+            continue
+        body = tail[pos + 8:pos + 8 + need]
+        return pos, [body[i * _FIELD_RECORD:(i + 1) * _FIELD_RECORD] for i in range(count)]
+    return None
+
+
+def _utf16_end(raw: bytes) -> int | None:
+    limit = len(raw) - (len(raw) % 2)
+    for index in range(0, limit, 2):
+        if raw[index:index + 2] == b"\x00\x00":
+            return index
+    return None
+
+
+def _build_alias_value(entries: list[tuple[int, str]], prefix: bytes, records: list[bytes], suffix: bytes) -> bytes:
+    cursor = 8 + len(entries) * 8
+    packed: list[tuple[int, int]] = []
+    strings = bytearray()
+    for fid, name in entries:
+        packed.append((fid, cursor))
+        raw = name.encode("utf-16le") + b"\x00\x00"
+        strings += raw
+        cursor += len(raw)
+    out = struct.pack("<III", cursor, cursor, len(entries))
+    for fid, offset in packed:
+        out += struct.pack("<II", fid, offset)
+    out += bytes(strings)
+    body = b"".join(records)
+    return out + prefix + struct.pack("<II", len(records), len(body)) + body + suffix
+
+
+def _fresh_record(records: list[bytes], field_id: int) -> bytes:
+    used = {struct.unpack_from("<H", rec, 22)[0] for rec in records}
+    rec = bytearray(records[0])
+    struct.pack_into("<I", rec, 0, field_id)
+    stamp = struct.unpack_from("<H", rec, 22)[0]
+    for _ in range(len(used) + 2):
+        stamp = (stamp + 1) & 0xFFFF
+        if stamp not in used and stamp != 0:
+            break
+    struct.pack_into("<H", rec, 22, stamp)
+    return bytes(rec)

@@ -11,7 +11,7 @@ from pymppwriter import validate
 
 from mppfill.errors import MppFillError
 from mppfill.export import check_output
-from mppfill.map import to_project
+from mppfill.map import apply_planner_profile, to_project
 from mppfill.mspdi import load_bytes
 
 NS = "http://schemas.microsoft.com/project"
@@ -207,6 +207,32 @@ class ParseTests(unittest.TestCase):
         </Tasks></Project>"""
         with self.assertRaises(MppFillError):
             to_project(load_bytes(xml.encode("utf-8")))
+
+    def test_a_milestone_keeps_its_hours_and_the_send_writes_minutes(self):
+        xml = f"""<Project xmlns="{NS}"><Name>A</Name><StartDate>2026-11-02T08:00:00</StartDate><MinutesPerDay>480</MinutesPerDay>
+          <Tasks><Task><UID>1</UID><ID>1</ID><Name>AANT</Name><OutlineLevel>1</OutlineLevel>
+            <Milestone>1</Milestone><Start>2027-05-10T08:00:00</Start><Finish>2027-05-10T10:00:00</Finish>
+            <Duration>PT2H0M0S</Duration><DurationFormat>5</DurationFormat>
+          </Task></Tasks></Project>"""
+        plan = load_bytes(xml.encode("utf-8"))
+        self.assertEqual(plan.tasks[0].duration_days, 0.25)
+        project, _ = to_project(plan)
+        apply_planner_profile(project.tasks)
+        self.assertEqual(project.tasks[0].duration_days, 0.25)
+        self.assertEqual(project.tasks[0].duration_units, "m")
+
+    def test_text_field_aliases_are_kept_for_the_mpp(self):
+        xml = f"""<Project xmlns="{NS}"><Name>A</Name><StartDate>2026-11-02T08:00:00</StartDate>
+          <ExtendedAttributes>
+            <ExtendedAttribute><FieldID>188743748</FieldID><FieldName>Text8</FieldName><Alias>Notes</Alias></ExtendedAttribute>
+            <ExtendedAttribute><FieldID>188743731</FieldID><Alias>Milestone Type</Alias></ExtendedAttribute>
+          </ExtendedAttributes>
+          <Tasks><Task><UID>1</UID><ID>1</ID><Name>A</Name><OutlineLevel>1</OutlineLevel>
+            <Start>2026-11-02T08:00:00</Start><Finish>2026-11-02T17:00:00</Finish><Duration>PT8H0M0S</Duration>
+          </Task></Tasks></Project>"""
+        plan = load_bytes(xml.encode("utf-8"))
+        self.assertEqual(plan.aliases.get(188743748), "Notes")
+        self.assertEqual(plan.aliases.get(188743731), "Milestone Type")
 
     def test_malformed_xml_and_doctype_are_refused(self):
         with self.assertRaises(MppFillError):

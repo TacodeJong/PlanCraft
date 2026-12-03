@@ -122,7 +122,7 @@ def apply_planner_profile(tasks: list) -> list[str]:
     as 100% complete.
     """
     summary_ids = {task.parent_uid for task in tasks if task.parent_uid}
-    pinned = dropped_deadline = cleared_manual = milestones = 0
+    pinned = dropped_deadline = cleared_manual = milestones = minutes_shown = 0
     for task in tasks:
         if task.manual:
             task.manual = False
@@ -140,6 +140,11 @@ def apply_planner_profile(tasks: list) -> list[str]:
             task.duration_days = 0.125
             task.finish = advance_working(task.start, 600)
             milestones += 1
+        # "0,13 dagen" is one hour. Planner rejects a fraction of a day and
+        # accepts the same length as minutes ("60 minuten", "120 minuten").
+        if _hours_as_minutes(task):
+            task.duration_units = "m"
+            minutes_shown += 1
         if task.constraint != "SNET" or task.constraint_date != task.start:
             task.constraint = "SNET"
             task.constraint_date = task.start
@@ -153,7 +158,20 @@ def apply_planner_profile(tasks: list) -> list[str]:
         notes.append("manually scheduled tasks were exported as automatically scheduled, keeping their start, finish and duration")
     if milestones:
         notes.append("milestones with no duration are one hour from their start, so an unfinished one stays at 0%")
+    if minutes_shown:
+        notes.append("hour-long durations were written in minutes; Planner rejects a fraction of a day")
     return notes
+
+
+def _hours_as_minutes(task) -> bool:
+    """Hours, and a day-count that is not a whole day, display as minutes."""
+    unit = getattr(task, "duration_units", "d") or "d"
+    if unit == "h":
+        return True
+    if unit != "d":
+        return False
+    days = task.duration_days
+    return abs(days - round(days)) > 1e-4
 
 
 def _shell(plan: XmlPlan, notes: list[str]) -> Project:

@@ -449,6 +449,8 @@ fn pair(key: &str) -> Option<(&'static str, &'static str)> {
         "rpt.mark" => ("Mark", "Markering"),
         "rpt.mark_note" => ("Mark note", "Markeringnotitie"),
         "status_bar.filter" => ("Filter", "Filter"),
+        "status_bar.unsaved" => ("Not saved yet", "Nog niet opgeslagen"),
+        "status_bar.on_server" => ("On the server", "Op de server"),
         "filter.show_selection" => ("Show selection", "Toon selectie"),
         "filter.clear_activity" => ("Clear filter", "Filter wissen"),
         "filter.subtree" => ("Task and subtasks", "Taak en subtaken"),

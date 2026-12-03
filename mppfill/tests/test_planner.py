@@ -101,11 +101,29 @@ class PlannerRequestTest(unittest.TestCase):
         self.assertIsNone(leaf.deadline)
         self.assertFalse(leaf.manual)
         self.assertEqual(milestone.duration_days, 0.125)
+        self.assertEqual(milestone.duration_units, "m")
         self.assertEqual(milestone.finish, datetime(2027, 1, 4, 9, 0))
         self.assertEqual(point.duration_days, 0.125)
+        self.assertEqual(point.duration_units, "m")
         self.assertEqual(point.finish, datetime(2027, 1, 4, 9, 0))
+        self.assertEqual(leaf.duration_units, "d")
         self.assertTrue(any("start-no-earlier-than" in note for note in notes))
         self.assertTrue(any("deadlines" in note for note in notes))
+        self.assertTrue(any("minutes" in note for note in notes))
+
+    def test_hours_are_written_as_minutes(self) -> None:
+        start = datetime(2027, 5, 10, 8, 0)
+        two_hours = Task(uid=1, name="Overleg", start=start, finish=start, duration_days=0.25, duration_units="h")
+        one_twenty = Task(uid=2, name="AANT", start=start, finish=start, duration_days=0.25, duration_units="d")
+        whole_day = Task(uid=3, name="Dag", start=start, finish=start, duration_days=1, duration_units="d")
+        week = Task(uid=4, name="Week", start=start, finish=start, duration_days=5, duration_units="w")
+        apply_planner_profile([two_hours, one_twenty, whole_day, week])
+        self.assertEqual(two_hours.duration_units, "m")
+        self.assertEqual(two_hours.duration_days, 0.25)
+        self.assertEqual(one_twenty.duration_units, "m")
+        self.assertEqual(one_twenty.duration_days, 0.25)
+        self.assertEqual(whole_day.duration_units, "d")
+        self.assertEqual(week.duration_units, "w")
 
     def test_the_date_check_prints_the_documented_tasks(self) -> None:
         lines = check_lines(

@@ -182,5 +182,40 @@ def _percents(path: Path) -> dict[str, tuple[int, int, int, int]]:
         gc.collect()
 
 
+def _template() -> Path | None:
+    candidates = [DEFAULT_TEMPLATE, Path(r"D:\Drenthe\PlanCraft\mppfill\PLANNER-cyclus.mpp")]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+@unittest.skipUnless(_template() is not None, "template not found")
+class AliasTests(unittest.TestCase):
+    def test_notes_is_named_beside_the_columns_the_template_already_has(self):
+        from pymppwriter.writer import MppWriter
+
+        from mppfill.template_fix import install_text_aliases
+
+        template = _template()
+        self.assertIsNotNone(template)
+        writer = MppWriter(str(template))
+        try:
+            install_text_aliases(writer, {188743748: "Notes", 188743731: "Do not rename"})
+            blob = writer._get("   114/TBkndTask/Props")
+            text = blob.decode("utf-16le", errors="replace")
+            self.assertIn("Notes", text)
+            self.assertEqual(text.count("Notes"), 1)
+            self.assertIn("Resources", text)
+            self.assertIn("Milestone Type", text)
+            self.assertNotIn("Do not rename", text)
+            install_text_aliases(writer, {188743748: "Notes"})
+            again = writer._get("   114/TBkndTask/Props").decode("utf-16le", errors="replace")
+            self.assertEqual(again.count("Notes"), 1)
+        finally:
+            del writer
+            gc.collect()
+
+
 if __name__ == "__main__":
     unittest.main()
