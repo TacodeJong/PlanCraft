@@ -43,8 +43,16 @@ def push_project(
     calendar_id: str,
     name: str,
     app_id: str = DEFAULT_APP,
+    buckets: list[tuple[str, str, str]] | None = None,
+    bucket_gaps: list[str] | None = None,
 ) -> str:
-    """Upload `mpp` into a new Planner project. Returns the new project id."""
+    """Upload `mpp` into a new Planner project. Returns the new project id.
+
+    `buckets` is `(task name, bucket name, planner task id)` in plan order.
+    The task id is used only when every one of them is a task of this new
+    project. A send creates the project, so the ids stored on an earlier
+    project do not match and the tasks are paired by name.
+    """
     org = _org(org)
     calendar_id = _guid(calendar_id, "calendar")
     app_id = _guid(app_id, "app")
@@ -61,6 +69,7 @@ def push_project(
         print(f"- {code}: {count}")
     _wait_for_schedule(org, token, project_id)
     _correct_milestone_progress(org, token, project_id, marks)
+    _place_buckets(org, token, project_id, buckets or [], bucket_gaps or [])
     _open_project(link)
     return project_id
 
@@ -432,6 +441,164 @@ def progress_entity(task_id: str, progress: float) -> dict:
     }
 
 
+# The four buckets Planner Premium shows. A board column is already one of these names
+# by the time it is written into the XML.
+_BUCKETS = {
+    "not started": "Not Started",
+    "niet gestart": "Not Started",
+    "next up": "Next up",
+    "started": "Next up",
+    "gestart": "Next up",
+    "in progress": "In progress",
+    "bezig": "In progress",
+    "done": "Done",
+    "gereed": "Done",
+}
+
+
+def canonical_bucket(name: object) -> str:
+    """One of the four Planner bucket names, or empty when `name` is not one of them."""
+    return _BUCKETS.get(" ".join(str(name or "").casefold().split()), "")
+
+
+def task_buckets(tasks: list) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """`(name, bucket, planner task id)` in task order, and one note per unmapped column.
+
+    The project summary row (uid 0) is not a task Planner places. A task id that is
+    not a GUID is left blank. The same column is noted once.
+    """
+    marks: list[tuple[str, str, str]] = []
+    gaps: list[str] = []
+    seen: set[str] = set()
+    for task in tasks:
+        if getattr(task, "uid", None) == 0:
+            continue
+        bucket = canonical_bucket(getattr(task, "bucket", ""))
+        gap = " ".join(str(getattr(task, "bucket_gap", "") or "").split())
+        if not bucket:
+            if gap:
+                key = gap.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    label = gap if len(gap) <= 80 else gap[:80]
+                    gaps.append(f"{label}: that board column has no Planner bucket")
+            continue
+        task_id = str(getattr(task, "planner_task_id", "") or "").strip()
+        if not _GUID.match(task_id):
+            task_id = ""
+        marks.append((str(getattr(task, "name", "") or ""), bucket, task_id))
+    return marks, gaps
+
+
+def pair_buckets(rows: list) -> dict[str, str]:
+    """Map a canonical bucket name to `msdyn_projectbucketid`.
+
+    Names match without case. The first id for a name wins. A row without a
+    GUID, or a name that is not one of the four buckets, is left out.
+    """
+    found: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        bucket_id = str(row.get("msdyn_projectbucketid") or "")
+        if not _GUID.match(bucket_id):
+            continue
+        name = canonical_bucket(row.get("msdyn_name"))
+        if not name or name in found:
+            continue
+        found[name] = bucket_id
+    return found
+
+
+def bucket_entity(task_id: str, bucket_id: str) -> dict:
+    """Schedule update that places one task in a bucket. No token."""
+    return {
+        "@odata.type": "Microsoft.Dynamics.CRM.msdyn_projecttask",
+        "msdyn_projecttaskid": task_id,
+        "msdyn_projectbucket@odata.bind": f"/msdyn_projectbuckets({bucket_id})",
+    }
+
+
+def bucket_request(task_id: str, bucket_id: str, operation: str) -> dict:
+    """Body of one `msdyn_PssUpdateV1` call inside an operation set."""
+    return {"Entity": bucket_entity(task_id, bucket_id), "OperationSetId": operation}
+
+
+def bucket_updates(
+    marks: list[tuple[str, str, str]],
+    rows: list,
+    buckets: dict[str, str],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Pair each mark with an imported task and a bucket id.
+
+    `marks` is `(task name, bucket name, planner task id)` in plan order.
+    `rows` are `msdyn_projecttask` records. `buckets` maps a canonical bucket
+    name to `msdyn_projectbucketid`.
+
+    When every mark carries a task id, and every one of those ids is in `rows`,
+    the ids are the pairing. That is the stored map, and only when it names
+    tasks of this project. Otherwise names are paired in order, duplicates
+    included, the same way milestone percent is. A missing bucket still consumes
+    its row, so the next task of the same name is not given the earlier row.
+    A bucket this project does not have is skipped and named in the notes.
+    """
+    notes: list[str] = []
+    usable: list[tuple[str, str, str]] = []
+    for name, bucket, task_id in marks:
+        canon = canonical_bucket(bucket)
+        if canon:
+            usable.append((str(name), canon, str(task_id or "")))
+    if not usable:
+        return [], notes
+    # Pair first, including a bucket this project does not have, so a later task
+    # with the same name still meets the row that belongs to it.
+    by_id = _row_ids(rows)
+    paired: list[tuple[str, str]] = []
+    if all(_GUID.match(task_id) and task_id.casefold() in by_id for _, _, task_id in usable):
+        for _, canon, task_id in usable:
+            found = by_id.get(task_id.casefold())
+            if found:
+                paired.append((found, canon))
+    else:
+        waiting: dict[str, list[dict]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            task_id = str(row.get("msdyn_projecttaskid") or "")
+            if not _GUID.match(task_id):
+                continue
+            waiting.setdefault(_task_name(row.get("msdyn_subject")), []).append(row)
+        for name, canon, _ in usable:
+            queue = waiting.get(_task_name(name))
+            if not queue:
+                continue
+            row = queue.pop(0)
+            paired.append((str(row.get("msdyn_projecttaskid")), canon))
+    updates: list[tuple[str, str]] = []
+    missing: list[str] = []
+    for task_id, canon in paired:
+        bucket_id = buckets.get(canon) or ""
+        if not bucket_id:
+            if canon not in missing:
+                missing.append(canon)
+            continue
+        updates.append((task_id, bucket_id))
+    for canon in missing:
+        notes.append(f"{canon}: that bucket is not on this project")
+    return updates, notes
+
+
+def _row_ids(rows: list) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        task_id = str(row.get("msdyn_projecttaskid") or "")
+        if _GUID.match(task_id):
+            found.setdefault(task_id.casefold(), task_id)
+    return found
+
+
 def _correct_milestone_progress(org: str, token: str, project_id: str, marks: list[tuple[str, int]]) -> None:
     """Write each milestone's percent onto the imported task.
 
@@ -480,15 +647,88 @@ def _send_progress(org: str, token: str, project_id: str, updates: list[tuple[st
 
 
 def _batches(items: list[tuple[str, float]], size: int) -> list[list[tuple[str, float]]]:
-    return [items[start:start + size] for start in range(0, len(items), size)]
+    return _chunks(items, size)
 
 
-def _open_operation_set(org: str, token: str, project_id: str) -> str:
+def _chunks(items: list, size: int) -> list:
+    step = size if size > 0 else 1
+    return [items[start:start + step] for start in range(0, len(items), step)]
+
+
+def _place_buckets(
+    org: str,
+    token: str,
+    project_id: str,
+    marks: list[tuple[str, str, str]],
+    gaps: list[str],
+) -> None:
+    """Read this project's buckets and place each imported task. No new bucket is created."""
+    for gap in gaps:
+        text = " ".join(str(gap).split())
+        if text:
+            print(f"- {text[:300]}")
+    if not marks:
+        return
+    bucket_rows = _project_list(org, token, project_id, "msdyn_projectbuckets", "msdyn_projectbucketid,msdyn_name")
+    if bucket_rows is None:
+        print("- Planner did not return the buckets for this project")
+        return
+    task_rows = _project_list(org, token, project_id, "msdyn_projecttasks", "msdyn_projecttaskid,msdyn_subject")
+    if task_rows is None:
+        print("- Planner did not return the tasks for this project")
+        return
+    updates, notes = bucket_updates(marks, task_rows, pair_buckets(bucket_rows))
+    for note in notes:
+        print(f"- {note}")
+    if not updates:
+        return
+    if _send_buckets(org, token, project_id, updates):
+        print(f"Buckets: {len(updates)} tasks placed.")
+        return
+    print("- Planner did not accept the bucket update")
+
+
+def _send_buckets(org: str, token: str, project_id: str, updates: list[tuple[str, str]]) -> bool:
+    """Send bucket placements through the same operation set the milestone percent uses."""
+    sent = False
+    for batch in _chunks(updates, 200):
+        operation = _open_operation_set(org, token, project_id, "Task board buckets")
+        if not operation:
+            return False
+        accepted = True
+        for task_id, bucket_id in batch:
+            status, _body = _call(
+                "POST",
+                f"{org}/api/data/v9.2/msdyn_PssUpdateV1",
+                token,
+                json.dumps(bucket_request(task_id, bucket_id, operation)).encode("utf-8"),
+                {"Content-Type": "application/json"},
+            )
+            if status not in (200, 204):
+                accepted = False
+                break
+        if not accepted or not _execute_operation_set(org, token, operation):
+            _abandon_operation_set(org, token, operation)
+            return False
+        sent = True
+    return sent
+
+
+def _project_list(org: str, token: str, project_id: str, collection: str, select: str) -> list | None:
+    query = urllib.parse.quote(f"_msdyn_project_value eq {project_id}")
+    url = f"{org}/api/data/v9.2/{collection}?$select={select}&$filter={query}"
+    try:
+        return _pages(org, token, url)
+    except MppFillError:
+        return None
+
+
+def _open_operation_set(org: str, token: str, project_id: str, description: str = "Milestone percent from the plan") -> str:
     status, body = _call(
         "POST",
         f"{org}/api/data/v9.2/msdyn_CreateOperationSetV1",
         token,
-        json.dumps({"ProjectId": project_id, "Description": "Milestone percent from the plan"}).encode("utf-8"),
+        json.dumps({"ProjectId": project_id, "Description": description}).encode("utf-8"),
         {"Content-Type": "application/json"},
     )
     if status not in (200, 201):
@@ -532,6 +772,109 @@ def _operation_id(body: bytes) -> str:
     if isinstance(nested, str):
         return _operation_id(nested.encode("utf-8"))
     return ""
+
+
+def project_choices(payload: dict) -> list[tuple[str, str, str]]:
+    """`(id, createdon, name)` from one page of `msdyn_projects`."""
+    return _records(payload, "msdyn_projectid", "createdon", "msdyn_subject")
+
+
+def task_choices(payload: dict) -> list[tuple[str, str, str]]:
+    """`(id, yyyy-mm-dd or '-', name)` from one page of `msdyn_projecttasks`."""
+    value = payload.get("value") if isinstance(payload, dict) else None
+    if not isinstance(value, list):
+        return []
+    out: list[tuple[str, str, str]] = []
+    for row in value:
+        if not isinstance(row, dict):
+            continue
+        task_id = str(row.get("msdyn_projecttaskid") or "")
+        if not _GUID.match(task_id):
+            continue
+        out.append((task_id, _day(row.get("msdyn_scheduledstart")), _line_name(row.get("msdyn_subject"))))
+    return out
+
+
+def projects_query(org: str) -> str:
+    """URL for the twenty newest projects. The sort words are encoded: urllib rejects a raw space."""
+    select = "msdyn_projectid,msdyn_subject,createdon"
+    order = urllib.parse.quote("createdon desc")
+    return f"{org}/api/data/v9.2/msdyn_projects?$select={select}&$orderby={order}&$top=20"
+
+
+def list_projects(org: str) -> list[tuple[str, str, str]]:
+    """The twenty newest Planner projects: id, created time, name."""
+    org = _org(org)
+    token = _token(org)
+    return project_choices({"value": _pages(org, token, projects_query(org))})[:20]
+
+
+def list_task_rows(org: str, project_id: str) -> list[tuple[str, str, str]]:
+    """Every task in one Planner project: id, start day, name."""
+    org = _org(org)
+    project_id = _guid(project_id, "project")
+    token = _token(org)
+    filt = urllib.parse.quote(f"_msdyn_project_value eq {project_id}")
+    select = "msdyn_projecttaskid,msdyn_subject,msdyn_scheduledstart"
+    url = f"{org}/api/data/v9.2/msdyn_projecttasks?$select={select}&$filter={filt}"
+    return task_choices({"value": _pages(org, token, url)})
+
+
+def _records(payload: dict, id_key: str, when_key: str, name_key: str) -> list[tuple[str, str, str]]:
+    value = payload.get("value") if isinstance(payload, dict) else None
+    if not isinstance(value, list):
+        return []
+    out: list[tuple[str, str, str]] = []
+    for row in value:
+        if not isinstance(row, dict):
+            continue
+        item_id = str(row.get(id_key) or "")
+        if not _GUID.match(item_id):
+            continue
+        created = str(row.get(when_key) or "")
+        out.append((item_id, created, _line_name(row.get(name_key))))
+    return out
+
+
+def _pages(org: str, token: str, url: str) -> list:
+    rows: list = []
+    seen: set[str] = set()
+    for _ in range(8):
+        if url in seen or len(rows) >= 2000:
+            break
+        seen.add(url)
+        status, body = _call("GET", url, token)
+        if status != 200:
+            raise MppFillError(_http_error(status, body))
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise MppFillError("Planner returned a list that is not JSON") from exc
+        if not isinstance(payload, dict):
+            raise MppFillError("Planner returned a list that is not a record")
+        value = payload.get("value")
+        if isinstance(value, list):
+            rows.extend(item for item in value if isinstance(item, dict))
+        nxt = payload.get("@odata.nextLink")
+        if not isinstance(nxt, str) or not nxt.startswith(f"{org}/"):
+            break
+        url = nxt
+    return rows
+
+
+def _day(value: object) -> str:
+    text = str(value or "")
+    head = text[:10]
+    if len(head) == 10 and head[4:5] == "-" and head[7:8] == "-" and head.replace("-", "").isdigit():
+        return head
+    return "-"
+
+
+def _line_name(value: object) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) > 800:
+        text = text[:800]
+    return text or "(no name)"
 
 
 def _milestone_rows(org: str, token: str, project_id: str) -> list:

@@ -97,7 +97,9 @@ pub fn to_xml(p: &Project) -> (String, Vec<String>) {
 /// scheduled tasks (so a finish constraint does not stretch the duration back to the plan start),
 /// milestones at their scheduled duration (one hour when none was typed), assignments of work
 /// resources on leaf tasks, and text columns for notes, deliverable, row mark, mark note, bar
-/// color, recipients and workflow status.
+/// color, recipients and workflow status. The Task Board column is written as `PlannerBucket`
+/// (or `PlannerBucketGap` when that column is not one of the four Planner buckets). That element
+/// is not a custom field; the import does not turn it into a bucket.
 pub fn to_xml_for_planner(p: &Project) -> (String, Vec<String>) {
     write::export_with(p, write::Profile::PlannerPremium)
 }

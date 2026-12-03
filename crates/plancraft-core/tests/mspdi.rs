@@ -1027,7 +1027,40 @@ fn planner_profile_adds_notes_and_row_mark_after_resources() {
     assert!(joined.contains("Status"));
 }
 
-fn task_slice(xml: &str, name: &str) -> &str {
+/// The workflow status travels as the English Planner bucket, not as a custom field.
+/// A stored Planner task id is written beside the bucket and is not a text column.
+#[test]
+fn planner_profile_writes_the_status_bucket_in_english() {
+    let mut p = Project::new("Cycle", d(2026, 10, 15));
+    let _stay = p.add_task("Stay", None);
+    let soon = p.add_task("Soon", None);
+    p.set_task_status(soon, TaskStatus::Started).unwrap();
+    let done = p.add_task("Finished", None);
+    p.set_task_status(done, TaskStatus::Done).unwrap();
+    let review = p.add_board_column("Review", None, None).unwrap();
+    let held = p.add_task("Held", None);
+    p.set_board_status(&[held], review).unwrap();
+    p.remember_planner("cccccccc-cccc-cccc-cccc-cccccccccccc", &[(soon, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into())]).unwrap();
+    recalculate(&mut p);
+
+    let (xml, _notes) = mspdi::to_xml_for_planner(&p);
+    let stay_xml = task_slice(&xml, "Stay");
+    let soon_xml = task_slice(&xml, "Soon");
+    let done_xml = task_slice(&xml, "Finished");
+    let held_xml = task_slice(&xml, "Held");
+    assert!(stay_xml.contains("<PlannerBucket>Not Started</PlannerBucket>"));
+    assert!(!stay_xml.contains("<PlannerTaskId>"));
+    assert!(soon_xml.contains("<PlannerBucket>Next up</PlannerBucket>"));
+    assert!(soon_xml.contains("<PlannerTaskId>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa</PlannerTaskId>"));
+    assert!(done_xml.contains("<PlannerBucket>Done</PlannerBucket>"));
+    assert!(held_xml.contains("<PlannerBucket>Not Started</PlannerBucket>"), "a custom column does not replace the status");
+    assert!(!held_xml.contains("<PlannerBucketGap>"));
+    assert!(!xml.contains("<Alias>PlannerBucket</Alias>"));
+    let (plain, _) = mspdi::to_xml(&p);
+    assert!(!plain.contains("<PlannerBucket"), "a Project file does not carry the send hint");
+}
+
+fn task_slice<'a>(xml: &'a str, name: &str) -> &'a str {
     let at = xml.find(name).unwrap();
     let end = xml[at..].find("</Task>").unwrap() + at;
     &xml[at..end]

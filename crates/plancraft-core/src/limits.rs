@@ -214,6 +214,17 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
         }
     }
 
+    if p.planner_project.as_deref().is_some_and(|id| !crate::planner_ids::is_guid(id)) {
+        p.planner_project = None;
+        s.note("the Planner project id was not kept");
+    }
+    let mut seen_planner = HashSet::new();
+    let before = p.planner_tasks.len();
+    p.planner_tasks.retain(|task, id| tasks.contains(task) && crate::planner_ids::is_guid(id) && seen_planner.insert(id.clone()));
+    if p.planner_tasks.len() != before {
+        s.note("a Planner task id was not kept");
+    }
+
     for e in &mut p.external_projects {
         s.name(&mut e.name);
         s.notes(&mut e.path);

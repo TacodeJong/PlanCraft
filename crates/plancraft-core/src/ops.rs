@@ -2010,6 +2010,70 @@ impl Project {
         Ok(id)
     }
 
+    /// Remembers a Planner Premium project and the task id Planner assigned to each paired task.
+    ///
+    /// Replaces any ids stored earlier, so the plan points at one Planner project.
+    pub fn remember_planner(&mut self, project_id: &str, links: &[(TaskId, String)]) -> PlanResult<usize> {
+        if !crate::planner_ids::is_guid(project_id) {
+            return invalid("the Planner project id is not a GUID");
+        }
+        if links.is_empty() {
+            return invalid("no Planner task could be paired with this plan");
+        }
+        let mut seen = HashSet::new();
+        for (task, planner) in links {
+            self.require_task(*task)?;
+            if !crate::planner_ids::is_guid(planner) || !seen.insert(planner.clone()) {
+                return invalid("a Planner task id is missing or was paired twice");
+            }
+        }
+        self.planner_project = Some(project_id.to_string());
+        self.planner_tasks.clear();
+        for (task, planner) in links {
+            self.planner_tasks.insert(*task, planner.clone());
+        }
+        Ok(links.len())
+    }
+
+    /// Adds Planner task ids for one project without dropping the ids already stored.
+    ///
+    /// An update that creates a task calls this with the new id. A task that already has that
+    /// same id is left as it is. A different Planner project is refused, so one plan keeps
+    /// pointing at one project.
+    pub fn link_planner_tasks(&mut self, project_id: &str, links: &[(TaskId, String)]) -> PlanResult<usize> {
+        if !crate::planner_ids::is_guid(project_id) {
+            return invalid("the Planner project id is not a GUID");
+        }
+        if self.planner_project.as_deref().is_some_and(|have| !have.eq_ignore_ascii_case(project_id)) {
+            return invalid("this plan is linked to a different Planner project");
+        }
+        let mut seen: HashSet<String> = self.planner_tasks.values().map(|id| id.to_ascii_lowercase()).collect();
+        let mut fresh = Vec::new();
+        for (task, planner) in links {
+            self.require_task(*task)?;
+            if !crate::planner_ids::is_guid(planner) {
+                return invalid("a Planner task id is missing or was paired twice");
+            }
+            if self.planner_tasks.get(task).is_some_and(|have| have.eq_ignore_ascii_case(planner)) {
+                continue;
+            }
+            if let Some(have) = self.planner_tasks.get(task) {
+                seen.remove(&have.to_ascii_lowercase());
+            }
+            if !seen.insert(planner.to_ascii_lowercase()) {
+                return invalid("a Planner task id is missing or was paired twice");
+            }
+            fresh.push((*task, planner.clone()));
+        }
+        if self.planner_project.is_none() {
+            self.planner_project = Some(project_id.to_string());
+        }
+        for (task, planner) in &fresh {
+            self.planner_tasks.insert(*task, planner.clone());
+        }
+        Ok(fresh.len())
+    }
+
     pub fn delete_time_entry(&mut self, id: TimeEntryId) -> PlanResult<()> {
         let pos = self.time_entries.iter().position(|e| e.id == id).ok_or(PlanError::TimeEntryNotFound(id))?;
         self.time_entries.remove(pos);

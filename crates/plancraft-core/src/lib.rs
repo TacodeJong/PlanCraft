@@ -35,6 +35,8 @@ pub mod network;
 pub mod ops;
 pub mod paths;
 pub mod pivot_xlsx;
+pub mod planner_bucket;
+pub mod planner_ids;
 pub mod planner_json;
 pub mod print;
 pub mod recurring;

@@ -32,6 +32,8 @@ pub enum Profile {
     /// task details and are repeated in a text column named Notes. Deliverable, row mark, mark
     /// note, bar color, recipients and workflow status go in text columns too: an existing custom
     /// field of that name is filled, otherwise a column is added while ten custom fields remain.
+    /// The Task Board column is also written as `PlannerBucket` for the schedule update after
+    /// import. It is not one of those custom fields, and the import does not read it.
     PlannerPremium,
 }
 
@@ -358,7 +360,7 @@ pub fn export_with(p: &Project, profile: Profile) -> (String, Vec<String>) {
     if p.tasks.iter().any(|t| t.recurrence.is_some()) {
         note("recurring tasks were written as summary tasks with their occurrences; the repeat pattern was left out");
     }
-    if p.tasks.iter().any(|t| t.board_status.is_some() || !t.show_on_board) {
+    if profile != Profile::PlannerPremium && p.tasks.iter().any(|t| t.board_status.is_some() || !t.show_on_board) {
         note("Task Board columns were left out");
     }
     if p.resources.iter().any(|r| r.kind != ResourceType::Work && (r.calendar.is_some() || !r.exceptions.is_empty())) {
@@ -1229,5 +1231,27 @@ fn task(
         w.leaf("Cost", b.cost);
         w.close("Baseline");
     }
+    if profile == Profile::PlannerPremium {
+        write_planner_bucket(w, p, row, t, note);
+    }
     w.close("Task");
+}
+
+/// The bucket the schedule update should set after import. A column that is not one of the four
+/// Planner names is recorded so the send can say which tasks were left where Planner put them.
+fn write_planner_bucket(w: &mut Writer, p: &Project, row: usize, t: &Task, note: &mut impl FnMut(&'static str)) {
+    if let Some(place) = crate::planner_bucket::placement(p, row) {
+        if let Some(bucket) = place.bucket {
+            w.leaf("PlannerBucket", bucket);
+        } else if let Some(column) = place.unmapped.as_deref() {
+            w.leaf("PlannerBucketGap", column);
+            note("a Task Board column has no Planner bucket; those tasks stay in the bucket Planner gives them");
+        }
+    }
+    // The stored id is how an update finds the row. It is written whether or not the task has a bucket.
+    if let Some(id) = p.planner_tasks.get(&t.id)
+        && crate::planner_ids::is_guid(id)
+    {
+        w.leaf("PlannerTaskId", id);
+    }
 }

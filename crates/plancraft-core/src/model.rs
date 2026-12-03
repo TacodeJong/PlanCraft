@@ -1419,6 +1419,12 @@ pub struct Project {
     pub company: String,
     #[serde(default)]
     pub notes: String,
+    /// Planner Premium project this plan was linked to (`msdyn_projectid`), after its task ids were read back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_project: Option<String>,
+    /// Planner Premium task id for each task (`msdyn_projecttaskid`), keyed by this plan's task id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub planner_tasks: std::collections::BTreeMap<TaskId, String>,
     pub start: DateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_date: Option<Date>,
@@ -1473,6 +1479,8 @@ impl Project {
             manager: String::new(),
             company: String::new(),
             notes: String::new(),
+            planner_project: None,
+            planner_tasks: std::collections::BTreeMap::new(),
             start: start_time,
             status_date: None,
             calendar: std_id,

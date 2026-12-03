@@ -66,6 +66,11 @@ class XmlTask:
     flag: dict[int, bool] = field(default_factory=dict)
     baselines: dict[int, XmlBaseline] = field(default_factory=dict)
     links: list[XmlLink] = field(default_factory=list)
+    # Planner bucket for the schedule update after import. Not a custom column.
+    bucket: str = ""
+    bucket_gap: str = ""
+    planner_task_id: str = ""
+    summary: bool = False
 
 
 @dataclass
@@ -347,6 +352,7 @@ def _task(node: ET.Element, plan: XmlPlan, notes: list[str]) -> XmlTask | None:
         effort_driven=_flag(_text(node, "EffortDriven")),
         calendar_uid=_int(_text(node, "CalendarUID")),
         guid=_guid(_text(node, "GUID"), uid, notes),
+        summary=_flag(_text(node, "Summary")),
     )
     for link_node in _children(node, "PredecessorLink"):
         link = _link(link_node, plan.minutes_per_day, uid, notes)
@@ -356,6 +362,9 @@ def _task(node: ET.Element, plan: XmlPlan, notes: list[str]) -> XmlTask | None:
         raise MppFillError(f"the file has more than {MAX_LINKS} dependencies")
     _custom(node, task, notes)
     _baselines(node, task, plan.minutes_per_day, notes)
+    task.bucket = _text(node, "PlannerBucket") or ""
+    task.bucket_gap = _text(node, "PlannerBucketGap") or ""
+    task.planner_task_id = _text(node, "PlannerTaskId") or ""
     return task
 
 

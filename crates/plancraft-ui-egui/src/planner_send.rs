@@ -50,6 +50,8 @@ pub enum SendEvent {
     Schedule(String),
     Task(String),
     Warning(String),
+    /// A task Planner just created: PlanCraft task number, Planner task id.
+    Linked(u32, String),
     Done(Result<(), SendFail>),
 }
 
@@ -86,23 +88,96 @@ fn send(project: Project, name: &str, org: &str, tx: &Sender<SendEvent>) {
         }
     };
     let name = clean_name(name);
-    let dir = std::env::temp_dir().join("plancraft-planner");
-    if std::fs::create_dir_all(&dir).is_err() {
-        let _ = tx.send(SendEvent::Done(Err(SendFail::Write)));
-        return;
-    }
-    let stem = file_stem(&name);
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let xml = dir.join(format!("{stem}-{stamp}.xml"));
-    let mpp = dir.join(format!("{stem}-{stamp}.mpp"));
-    let (text, _notes) = plancraft_core::mspdi::to_xml_for_planner(&project);
-    if plancraft_core::io::write_atomic(&xml, text.as_bytes(), plancraft_core::io::Privacy::KeepExisting).is_err() {
-        let _ = tx.send(SendEvent::Done(Err(SendFail::Write)));
-        return;
-    }
+    let xml = match write_plan_xml(&project, &name) {
+        Ok(path) => path,
+        Err(fail) => {
+            let _ = tx.send(SendEvent::Done(Err(fail)));
+            return;
+        }
+    };
+    let mpp = xml.with_extension("mpp");
     push(&resolved, &xml, &mpp, &name, org, tx);
     let _ = std::fs::remove_file(&xml);
     let _ = std::fs::remove_file(&mpp);
+}
+
+/// Start an update of the Planner project already linked from this plan.
+///
+/// The sidecar reads that project and sends a field only when it differs.
+pub fn start_update(project: Project, org: String, project_id: String) -> Receiver<SendEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || update(project, &org, &project_id, &tx));
+    rx
+}
+
+fn update(project: Project, org: &str, project_id: &str, tx: &Sender<SendEvent>) {
+    if !is_guid(project_id) {
+        let _ = tx.send(SendEvent::Done(Err(SendFail::Rejected("the Planner project id is not a GUID".into()))));
+        return;
+    }
+    let tool = match tool_of(&machine_hints()) {
+        Ok(tool) => tool,
+        Err(fail) => {
+            let _ = tx.send(SendEvent::Done(Err(fail)));
+            return;
+        }
+    };
+    let xml = match write_plan_xml(&project, &project.name) {
+        Ok(path) => path,
+        Err(fail) => {
+            let _ = tx.send(SendEvent::Done(Err(fail)));
+            return;
+        }
+    };
+    let mut args = vec!["update".to_string(), xml.display().to_string(), "--project".to_string(), project_id.to_string()];
+    push_org(&mut args, org);
+    let result = stream(&tool, &args, |line| forward_update(line, tx));
+    let _ = std::fs::remove_file(&xml);
+    let _ = tx.send(SendEvent::Done(result));
+}
+
+fn write_plan_xml(project: &Project, name: &str) -> Result<PathBuf, SendFail> {
+    let dir = std::env::temp_dir().join("plancraft-planner");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Err(SendFail::Write);
+    }
+    let stem = file_stem(name);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let xml = dir.join(format!("{stem}-{stamp}.xml"));
+    let (text, _notes) = plancraft_core::mspdi::to_xml_for_planner(project);
+    if plancraft_core::io::write_atomic(&xml, text.as_bytes(), plancraft_core::io::Privacy::KeepExisting).is_err() {
+        return Err(SendFail::Write);
+    }
+    Ok(xml)
+}
+
+fn forward_update(line: &str, tx: &Sender<SendEvent>) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.len() > MAX_LINE || secret_line(line) {
+        return true;
+    }
+    if let Some((task, id)) = parse_linked(line) {
+        return tx.send(SendEvent::Linked(task, id)).is_ok();
+    }
+    if line.starts_with("CHANGE ") || line.starts_with("UNCHANGED ") || line.starts_with("Updated ") || line.starts_with("Links:") {
+        return tx.send(SendEvent::Task(line.to_string())).is_ok();
+    }
+    if let Some(rest) = line.strip_prefix("- ") {
+        let text: String = rest.trim().chars().take(MAX_LINE).collect();
+        return tx.send(SendEvent::Warning(text)).is_ok();
+    }
+    true
+}
+
+fn parse_linked(line: &str) -> Option<(u32, String)> {
+    let rest = line.strip_prefix("LINKED ")?;
+    let mut parts = rest.split_whitespace();
+    let uid = parts.next()?.parse().ok()?;
+    let id = parts.next()?;
+    if uid == 0 || parts.next().is_some() || !is_guid(id) {
+        return None;
+    }
+    Some((uid, id.to_string()))
 }
 
 fn push(resolved: &Resolved, xml: &Path, mpp: &Path, name: &str, org: &str, tx: &Sender<SendEvent>) {
@@ -360,6 +435,190 @@ fn is_guid(text: &str) -> bool {
         && parts.iter().zip(widths).all(|(part, width)| part.len() == width && part.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// One Planner project the person can pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannerChoice {
+    pub id: String,
+    pub created: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListEvent {
+    Note(String),
+    Choice(PlannerChoice),
+    Done(Result<(), SendFail>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowEvent {
+    Note(String),
+    Row(plancraft_core::planner_ids::IncomingTask),
+    Done(Result<(), SendFail>),
+}
+
+struct Tool {
+    program: PathBuf,
+    module: bool,
+    work_dir: Option<PathBuf>,
+}
+
+/// List the newest Planner projects. The sign-in token stays in the sidecar.
+pub fn start_projects(org: String) -> Receiver<ListEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || fetch_projects(&org, &tx));
+    rx
+}
+
+/// Read the task ids of one Planner project.
+pub fn start_rows(org: String, project_id: String) -> Receiver<RowEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || fetch_rows(&org, &project_id, &tx));
+    rx
+}
+
+fn fetch_projects(org: &str, tx: &Sender<ListEvent>) {
+    let tool = match tool_of(&machine_hints()) {
+        Ok(tool) => tool,
+        Err(fail) => {
+            let _ = tx.send(ListEvent::Done(Err(fail)));
+            return;
+        }
+    };
+    let mut args = vec!["projects".to_string()];
+    push_org(&mut args, org);
+    let result = stream(&tool, &args, |line| {
+        if let Some(note) = side_note(line) {
+            let _ = tx.send(ListEvent::Note(note));
+        } else if let Some(choice) = parse_choice(line) {
+            let _ = tx.send(ListEvent::Choice(choice));
+        }
+        true
+    });
+    let _ = tx.send(ListEvent::Done(result));
+}
+
+fn fetch_rows(org: &str, project_id: &str, tx: &Sender<RowEvent>) {
+    if !is_guid(project_id) {
+        let _ = tx.send(RowEvent::Done(Err(SendFail::Rejected("the Planner project id is not a GUID".into()))));
+        return;
+    }
+    let tool = match tool_of(&machine_hints()) {
+        Ok(tool) => tool,
+        Err(fail) => {
+            let _ = tx.send(RowEvent::Done(Err(fail)));
+            return;
+        }
+    };
+    let mut args = vec!["task-rows".to_string(), project_id.to_string()];
+    push_org(&mut args, org);
+    let result = stream(&tool, &args, |line| {
+        if let Some(note) = side_note(line) {
+            let _ = tx.send(RowEvent::Note(note));
+        } else if let Some(row) = parse_row(line) {
+            let _ = tx.send(RowEvent::Row(row));
+        }
+        true
+    });
+    let _ = tx.send(RowEvent::Done(result));
+}
+
+fn push_org(args: &mut Vec<String>, org: &str) {
+    if let Some(org) = dynamics_org(org) {
+        args.push("--org".into());
+        args.push(org);
+    }
+}
+
+fn tool_of(hints: &Hints) -> Result<Tool, SendFail> {
+    let (program, module, work_dir) = find_tool(&hints.roots).ok_or(SendFail::NoTool)?;
+    Ok(Tool { program, module, work_dir })
+}
+
+fn stream(tool: &Tool, args: &[String], mut on_line: impl FnMut(&str) -> bool) -> Result<(), SendFail> {
+    let mut command = Command::new(&tool.program);
+    if tool.module {
+        command.arg("-m").arg("mppfill");
+    }
+    command.args(args);
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.env("PYTHONUNBUFFERED", "1");
+    command.env("PYTHONIOENCODING", "utf-8");
+    if let Some(dir) = &tool.work_dir {
+        command.current_dir(dir);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => return Err(SendFail::Start),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let err_thread = thread::spawn(move || stderr_tail(stderr));
+    if let Some(pipe) = stdout {
+        let mut reader = BufReader::new(pipe);
+        while let Some(line) = read_line(&mut reader) {
+            if secret_line(&line) {
+                continue;
+            }
+            if !on_line(&line) {
+                while read_line(&mut reader).is_some() {}
+                break;
+            }
+        }
+    }
+    let status = child.wait();
+    let err_text = err_thread.join().unwrap_or_default();
+    if status.is_ok_and(|s| s.success()) { Ok(()) } else { Err(SendFail::Rejected(sidecar_message(&err_text))) }
+}
+
+fn side_note(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with("A browser window will open") { Some(line.to_string()) } else { None }
+}
+
+pub fn when_label(created: &str) -> String {
+    let chars: Vec<char> = created.chars().take(19).collect();
+    let mark = |at: usize, want: char| chars.get(at) == Some(&want);
+    if chars.len() >= 16 && mark(4, '-') && mark(7, '-') && mark(10, 'T') && mark(13, ':') {
+        let piece = |from: usize, to: usize| chars.get(from..to).map(|part| part.iter().collect::<String>()).unwrap_or_default();
+        let trim_num = |text: String| {
+            let text = text.trim_start_matches('0').to_string();
+            if text.is_empty() { "0".to_string() } else { text }
+        };
+        return format!("{}-{}-{} {}", trim_num(piece(8, 10)), trim_num(piece(5, 7)), piece(0, 4), piece(11, 16));
+    }
+    created.chars().take(16).collect()
+}
+
+fn parse_choice(line: &str) -> Option<PlannerChoice> {
+    let (id, created, name) = split_tagged(line, "CHOICE")?;
+    Some(PlannerChoice { id, created, name })
+}
+
+fn parse_row(line: &str) -> Option<plancraft_core::planner_ids::IncomingTask> {
+    let (id, day, name) = split_tagged(line, "ROW")?;
+    let day = if day == "-" { None } else { parse_day(&day) };
+    Some(plancraft_core::planner_ids::IncomingTask { id, name, day })
+}
+
+fn split_tagged(line: &str, tag: &str) -> Option<(String, String, String)> {
+    let rest = line.trim().strip_prefix(tag)?.strip_prefix(' ')?;
+    let mut parts = rest.splitn(3, ' ');
+    let id = parts.next()?.to_string();
+    let second = parts.next()?.to_string();
+    let name = parts.next()?.trim().to_string();
+    if name.is_empty() || !is_guid(&id) { None } else { Some((id, second, name)) }
+}
+
+fn parse_day(text: &str) -> Option<plancraft_core::dates::Date> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() != 10 || chars.get(4) != Some(&'-') || chars.get(7) != Some(&'-') {
+        return None;
+    }
+    let piece = |from: usize, to: usize| chars.get(from..to).map(|part| part.iter().collect::<String>());
+    plancraft_core::dates::ymd(piece(0, 4)?.parse().ok()?, piece(5, 7)?.parse().ok()?, piece(8, 10)?.parse().ok()?)
+}
+
 fn read_line(reader: &mut impl BufRead) -> Option<String> {
     let mut buf = Vec::new();
     match reader.read_until(b'\n', &mut buf) {
@@ -447,6 +706,17 @@ mod tests {
         assert_eq!(resolved.template, config.join(STORED_TEMPLATE));
         assert!(is_template(&resolved.template));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_line_keeps_the_id_and_the_clock_is_shown_as_a_date() {
+        let choice = parse_choice("CHOICE 2e7344c2-ad5b-4581-8143-b9b1a4436d0c 2026-12-02T10:41:22Z PLANNER-cyclus").unwrap();
+        assert_eq!(choice.name, "PLANNER-cyclus");
+        assert_eq!(when_label(&choice.created), "2-12-2026 10:41");
+        let row = parse_row("ROW aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa 2027-05-10 Zomeroverleg AANT").unwrap();
+        assert_eq!(row.name, "Zomeroverleg AANT");
+        assert_eq!(row.day, plancraft_core::dates::ymd(2027, 5, 10));
+        assert!(parse_choice("CHOICE not-a-guid 2026-12-02T10:41:22Z Name").is_none());
     }
 
     #[test]

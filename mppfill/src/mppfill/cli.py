@@ -15,7 +15,8 @@ from .export import DEFAULT_TEMPLATE, check_output, check_template, write_projec
 from .limits import MAX_FILE_BYTES
 from .map import apply_planner_profile, to_project
 from .mspdi import load_path
-from .planner import DEFAULT_APP, DEFAULT_CALENDAR, DEFAULT_ORG, push_project
+from .planner import DEFAULT_APP, DEFAULT_CALENDAR, DEFAULT_ORG, list_projects, list_task_rows, push_project, task_buckets
+from .planner_update import update_project
 
 
 def _counted(count: int, singular: str, plural: str) -> str:
@@ -66,8 +67,26 @@ def main(argv: list[str] | None = None) -> int:
     )
     push.add_argument("--app", default=DEFAULT_APP, help="Power App id, used only to print the link")
 
+    projects = commands.add_parser("projects", help="list the newest Planner Premium projects")
+    projects.add_argument("--org", default=os.environ.get("MPPFILL_ORG", DEFAULT_ORG), help="Dynamics URL")
+
+    rows = commands.add_parser("task-rows", help="list task ids in one Planner Premium project")
+    rows.add_argument("project", help="Planner project id")
+    rows.add_argument("--org", default=os.environ.get("MPPFILL_ORG", DEFAULT_ORG), help="Dynamics URL")
+
+    update = commands.add_parser("update", help="send only changed tasks to a Planner project already linked")
+    update.add_argument("xml", type=Path, help="Planner-profile XML of the open plan")
+    update.add_argument("--project", required=True, help="Planner project id stored in the plan")
+    update.add_argument("--org", default=os.environ.get("MPPFILL_ORG", DEFAULT_ORG), help="Dynamics URL")
+
     args = parser.parse_args(argv)
     try:
+        if args.command == "projects":
+            return _projects(args)
+        if args.command == "task-rows":
+            return _task_rows(args)
+        if args.command == "update":
+            return _update(args)
         if args.command == "push":
             return _push(args)
         if args.command in (None, "xml-to-mpp"):
@@ -129,11 +148,14 @@ def _fill(args: argparse.Namespace) -> int:
 def _push(args: argparse.Namespace) -> int:
     if args.xml is None and args.mpp is None:
         raise MppFillError("pass an XML file, or pass --mpp")
+    marks: list[tuple[str, str, str]] = []
+    gaps: list[str] = []
     if args.xml is not None:
         dest = args.out if args.out is not None else args.xml.with_suffix(".mpp")
         check_template(args.template)
         check_output(dest, args.template, args.xml, args.force)
         plan = load_path(args.xml)
+        marks, gaps = task_buckets(plan.tasks)
         project, notes = to_project(plan)
         profile = apply_planner_profile(project.tasks)
         warnings = write_project(project, args.template, dest, plan.aliases)
@@ -156,7 +178,25 @@ def _push(args: argparse.Namespace) -> int:
     name = (args.name or mpp.stem).strip()
     if not name:
         raise MppFillError("the project name is empty")
-    push_project(mpp, args.org, args.calendar, name, args.app)
+    push_project(mpp, args.org, args.calendar, name, args.app, marks, gaps)
+    return 0
+
+
+def _projects(args: argparse.Namespace) -> int:
+    for project_id, created, name in list_projects(args.org):
+        print(f"CHOICE {project_id} {created or '-'} {name}")
+    return 0
+
+
+def _update(args: argparse.Namespace) -> int:
+    plan = load_path(args.xml)
+    update_project(plan.tasks, plan.minutes_per_day, args.org, args.project)
+    return 0
+
+
+def _task_rows(args: argparse.Namespace) -> int:
+    for task_id, day, name in list_task_rows(args.org, args.project):
+        print(f"ROW {task_id} {day} {name}")
     return 0
 
 

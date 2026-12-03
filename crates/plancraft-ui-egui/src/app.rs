@@ -3369,7 +3369,7 @@ impl PlanCraftApp {
         });
         dialogs::show_bound(&mut self.dialogs.planner_export, &mut ws, |d, doc| d.show(&ctx, doc, &mut self.settings, &mut planner_notes));
         let org = self.settings.planner.dataverse_org_url.clone();
-        dialogs::show_bound(&mut self.dialogs.planner_send, &mut ws, |d, doc| d.show(&ctx, doc, &org, &mut planner_notes));
+        dialogs::show_bound_ws(&mut self.dialogs.planner_send, &mut ws, |d, ws, handle| d.show(&ctx, ws, handle, &org, &mut planner_notes));
         drop(ws);
         for note in distill_notes {
             self.st.toast(ToastKind::Error, note);
